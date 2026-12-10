@@ -14,68 +14,88 @@ st.set_page_config(
 )
 
 DB_PATH = Path(__file__).resolve().parent.parent / "data" / "olist_warehouse.duckdb"
+MARTS_DIR = Path(__file__).resolve().parent.parent / "data" / "marts"
 
 
 @st.cache_data
-def load_marts() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, dict]:
-    """Load pre-aggregated analytics marts and warehouse metadata from DuckDB."""
-    if not DB_PATH.is_file():
+def load_marts(
+    prefer_duckdb: bool = True,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, str]:
+    """Load pre-aggregated analytics marts from DuckDB locally or Parquet marts on Cloud."""
+    if prefer_duckdb and DB_PATH.is_file():
+        con = duckdb.connect(str(DB_PATH), read_only=True)
+        try:
+            monthly = con.execute("SELECT * FROM analytics.mart_monthly_kpis ORDER BY purchase_month").df()
+            cohorts = con.execute("SELECT * FROM analytics.mart_cohort_retention ORDER BY cohort_month, month_number").df()
+            rfm = con.execute(
+                """
+                SELECT
+                    customer_segment,
+                    COUNT(*) AS customers,
+                    ROUND(SUM(monetary), 2) AS total_revenue,
+                    ROUND(AVG(monetary), 2) AS avg_ltv,
+                    ROUND(AVG(recency_days), 1) AS avg_recency_days,
+                    ROUND(AVG(avg_review_score), 2) AS avg_review_score
+                FROM analytics.mart_rfm_segments
+                GROUP BY customer_segment
+                ORDER BY total_revenue DESC
+                """
+            ).df()
+            delivery = con.execute("SELECT * FROM analytics.mart_delivery_impact ORDER BY delivery_bucket").df()
+            categories = con.execute("SELECT * FROM analytics.mart_category_performance ORDER BY revenue_rank").df()
+            states = con.execute("SELECT * FROM analytics.mart_state_logistics ORDER BY total_revenue DESC").df()
+        finally:
+            con.close()
+        return monthly, cohorts, rfm, delivery, categories, states, "DuckDB Warehouse (Local)"
+
+    required_parquets = [
+        "mart_monthly_kpis.parquet",
+        "mart_cohort_retention.parquet",
+        "mart_rfm_segments.parquet",
+        "mart_delivery_impact.parquet",
+        "mart_category_performance.parquet",
+        "mart_state_logistics.parquet",
+    ]
+    missing = [name for name in required_parquets if not (MARTS_DIR / name).is_file()]
+    if missing:
         raise FileNotFoundError(
-            f"Warehouse database not found at {DB_PATH}. "
-            "Run `python src/build_warehouse.py` and `python src/run_analytics.py` first."
+            f"Neither {DB_PATH} nor complete Parquet marts in {MARTS_DIR} were found. "
+            f"Missing: {', '.join(missing)}. Run `python src/build_warehouse.py` and `python src/run_analytics.py`."
         )
 
-    con = duckdb.connect(str(DB_PATH), read_only=True)
-    try:
-        monthly = con.execute("SELECT * FROM analytics.mart_monthly_kpis ORDER BY purchase_month").df()
-        cohorts = con.execute("SELECT * FROM analytics.mart_cohort_retention ORDER BY cohort_month, month_number").df()
-        rfm = con.execute(
-            """
-            SELECT
-                customer_segment,
-                COUNT(*) AS customers,
-                ROUND(SUM(monetary), 2) AS total_revenue,
-                ROUND(AVG(monetary), 2) AS avg_ltv,
-                ROUND(AVG(recency_days), 1) AS avg_recency_days,
-                ROUND(AVG(avg_review_score), 2) AS avg_review_score
-            FROM analytics.mart_rfm_segments
-            GROUP BY customer_segment
-            ORDER BY total_revenue DESC
-            """
-        ).df()
-        delivery = con.execute("SELECT * FROM analytics.mart_delivery_impact ORDER BY delivery_bucket").df()
-        categories = con.execute("SELECT * FROM analytics.mart_category_performance ORDER BY revenue_rank").df()
-        states = con.execute("SELECT * FROM analytics.mart_state_logistics ORDER BY total_revenue DESC").df()
+    monthly = pd.read_parquet(MARTS_DIR / "mart_monthly_kpis.parquet").sort_values("purchase_month").reset_index(drop=True)
+    monthly["purchase_month"] = pd.to_datetime(monthly["purchase_month"])
+    cohorts = (
+        pd.read_parquet(MARTS_DIR / "mart_cohort_retention.parquet")
+        .sort_values(["cohort_month", "month_number"])
+        .reset_index(drop=True)
+    )
+    cohorts["cohort_month"] = pd.to_datetime(cohorts["cohort_month"])
+    rfm_raw = pd.read_parquet(MARTS_DIR / "mart_rfm_segments.parquet")
+    rfm = (
+        rfm_raw.groupby("customer_segment", as_index=False)
+        .agg(
+            customers=("customer_unique_id", "count"),
+            total_revenue=("monetary", "sum"),
+            avg_ltv=("monetary", "mean"),
+            avg_recency_days=("recency_days", "mean"),
+            avg_review_score=("avg_review_score", "mean"),
+        )
+        .sort_values("total_revenue", ascending=False)
+        .reset_index(drop=True)
+    )
+    rfm["total_revenue"] = rfm["total_revenue"].round(2)
+    rfm["avg_ltv"] = rfm["avg_ltv"].round(2)
+    rfm["avg_recency_days"] = rfm["avg_recency_days"].round(1)
+    rfm["avg_review_score"] = rfm["avg_review_score"].round(2)
 
-        # Exact overall review & SLA stats across 2017-01..2018-08 delivered orders
-        summary_row = con.execute(
-            """
-            SELECT
-                COUNT(DISTINCT order_id) AS total_orders,
-                COUNT(DISTINCT customer_unique_id) AS unique_customers,
-                ROUND(SUM(total_payment_value), 2) AS total_revenue,
-                ROUND(AVG(avg_review_score), 2) AS weighted_review_score,
-                ROUND(AVG(is_late_delivery) * 100, 2) AS weighted_late_pct
-            FROM analytics.fact_orders
-            WHERE order_status = 'delivered'
-              AND purchase_month >= DATE '2017-01-01'
-              AND purchase_month <= DATE '2018-08-01'
-            """
-        ).fetchone()
-    finally:
-        con.close()
-
-    meta = {
-        "total_orders": int(summary_row[0]),
-        "unique_customers": int(summary_row[1]),
-        "total_revenue": float(summary_row[2]),
-        "weighted_review_score": float(summary_row[3]),
-        "weighted_late_pct": float(summary_row[4]),
-    }
-    return monthly, cohorts, rfm, delivery, categories, states, meta
+    delivery = pd.read_parquet(MARTS_DIR / "mart_delivery_impact.parquet").sort_values("delivery_bucket").reset_index(drop=True)
+    categories = pd.read_parquet(MARTS_DIR / "mart_category_performance.parquet").sort_values("revenue_rank").reset_index(drop=True)
+    states = pd.read_parquet(MARTS_DIR / "mart_state_logistics.parquet").sort_values("total_revenue", ascending=False).reset_index(drop=True)
+    return monthly, cohorts, rfm, delivery, categories, states, "Parquet Marts (Cloud Fallback)"
 
 
-monthly_df, cohort_df, rfm_df, delivery_df, category_df, state_df, warehouse_meta = load_marts()
+monthly_df, cohort_df, rfm_df, delivery_df, category_df, state_df, data_source = load_marts()
 monthly_df["month_label"] = pd.to_datetime(monthly_df["purchase_month"]).dt.strftime("%Y-%m")
 
 # --- SIDEBAR CONTROLS ---
@@ -97,7 +117,8 @@ with st.sidebar:
     st.divider()
     st.subheader("🏛️ Warehouse Architecture")
     st.markdown(
-        """
+        f"""
+        - **Data Source:** {data_source}
         - **Engine:** DuckDB (Embedded OLAP)
         - **Raw Layer:** 9 Olist CSV datasets
         - **Star Schema:** 5 Dimensions, 2 Fact Tables

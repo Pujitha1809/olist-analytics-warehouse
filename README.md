@@ -80,14 +80,15 @@ olist-analytics-warehouse/
 ├── app/
 │   └── dashboard.py              # 5-tab Streamlit + Plotly dashboard & What-If Simulator
 ├── data/
-│   ├── raw/                      # 9 Olist source CSV datasets
-│   └── olist_warehouse.duckdb    # Persisted DuckDB analytical warehouse
+│   ├── marts/                    # 6 lightweight ZSTD Parquet marts (~1.96 MB) for Cloud deploy
+│   ├── raw/                      # 9 Olist source CSV datasets (gitignored)
+│   └── olist_warehouse.duckdb    # Persisted DuckDB analytical warehouse (gitignored)
 ├── sql/
 │   ├── 01_star_schema.sql        # DDL for dimensions & fan-out-safe fact tables
 │   └── 02_analytics_marts.sql    # 6 analytical marts (KPIs, Cohorts, RFM, SLA, Categories, States)
 ├── src/
 │   ├── build_warehouse.py        # Raw ingestion, Star Schema build & 8 automated DQ checks
-│   └── run_analytics.py          # Mart execution & CLI executive summary printer
+│   └── run_analytics.py          # Mart execution, Parquet export & CLI summary printer
 ├── tests/
 │   └── test_warehouse.py         # Unittest suite verifying grain, FK integrity & mart invariants
 ├── .gitignore
@@ -136,6 +137,8 @@ python -m unittest discover -s tests -v
 ```bash
 python -m streamlit run app/dashboard.py
 ```
+
+The dashboard automatically reads from `data/olist_warehouse.duckdb` when built locally and falls back seamlessly to the lightweight Parquet marts in `data/marts/` for Streamlit Community Cloud deployment.
 
 ---
 
