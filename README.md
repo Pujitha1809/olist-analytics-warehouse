@@ -1,5 +1,9 @@
 # Olist E-Commerce Analytics Warehouse & Revenue Simulator
 
+[![Streamlit App](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://olist-analytics-warehouse-3elehuuhspqskxsm4dj4hj.streamlit.app/)
+
+**Live Demo:** [https://olist-analytics-warehouse-3elehuuhspqskxsm4dj4hj.streamlit.app/](https://olist-analytics-warehouse-3elehuuhspqskxsm4dj4hj.streamlit.app/)
+
 An end-to-end **analytics engineering and business intelligence platform** built on the Brazilian Olist E-Commerce public dataset (~100K orders across 9 relational CSVs). The project ingests raw data into **DuckDB**, models a **7-table Kimball Star Schema** with fan-out protection, builds **6 SQL analytics marts** using window functions and CTEs, validates integrity with **automated data quality & unit tests**, and serves an interactive **Streamlit + Plotly executive dashboard** with a **What-If Revenue Simulator**.
 
 ---
