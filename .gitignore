@@ -1,0 +1,25 @@
+# Python environments
+venv/
+.venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Data & DuckDB files (large raw CSVs and generated warehouse)
+data/raw/*.csv
+data/*.duckdb
+data/*.wal
+data/*.tmp
+
+# Streamlit local secrets
+.streamlit/secrets.toml
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
