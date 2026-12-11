@@ -6,7 +6,7 @@
 
 **Live Demo:** [https://olist-analytics-warehouse-3elehuuhspqskxsm4dj4hj.streamlit.app/](https://olist-analytics-warehouse-3elehuuhspqskxsm4dj4hj.streamlit.app/)
 
-An end-to-end **analytics engineering and business intelligence platform** built on the Brazilian Olist E-Commerce public dataset (~100K orders across 9 relational CSVs). The project ingests raw data into **DuckDB**, models a **7-table Kimball Star Schema** with fan-out protection, builds **7 SQL analytics marts** using window functions and CTEs, validates integrity with **12 automated data quality & reconciliation checks** plus synthetic/Parquet unit tests, and serves an interactive **Streamlit + Plotly dashboard** with an anchored **What-If Revenue Simulator**.
+An end-to-end **analytics engineering and business intelligence platform** built on the Brazilian Olist E-Commerce public dataset (~100K orders across 9 relational CSVs). The project ingests raw data into **DuckDB**, models a **7-table Kimball Star Schema** with fan-out protection, builds **7 SQL analytics marts** using window functions and CTEs, validates integrity with **11 warehouse checks + 1 mart reconciliation** plus synthetic/Parquet unit tests, and serves an interactive **Streamlit + Plotly dashboard** with an anchored **What-If Revenue Simulator**.
 
 ---
 
@@ -18,10 +18,10 @@ flowchart LR
     B --> C["DuckDB raw.* Schema<br/>(9 Tables)"]
     C --> D["Star Schema SQL<br/>(sql/01_star_schema.sql)"]
     D --> E["DuckDB analytics.* Star Schema<br/>(5 Dimensions incl. dim_date, 2 Facts)"]
-    E --> F["11 Automated DQ &<br/>Reconciliation Checks"]
+    E --> F["11 Warehouse Checks<br/>(src/build_warehouse.py)"]
     E --> G["Analytics Marts SQL<br/>(sql/02_analytics_marts.sql)"]
     G --> H["7 Pre-Aggregated Marts<br/>(analytics.mart_*)"]
-    H --> I["Mart Reconciliation +<br/>Parquet / --export-csv<br/>(src/run_analytics.py)"]
+    H --> I["1 Mart Reconciliation +<br/>Parquet / --export-csv<br/>(src/run_analytics.py)"]
     H --> J["Streamlit Dashboard &<br/>What-If Simulator<br/>(app/dashboard.py)"]
 ```
 
@@ -54,7 +54,7 @@ flowchart LR
 ### Analytics Marts (`analytics.mart_*`)
 
 1. **`mart_monthly_kpis`**: Monthly delivered orders, active customers, weekend/weekday split (`dim_date`), GMV, freight, revenue, AOV, late delivery rate, avg review score, and MoM growth (`LAG()`).
-2. **`mart_cohort_retention`**: Monthly customer acquisition cohorts and repeat-purchase retention across Months 0–12 (true first-order attribution across all years).
+2. **`mart_cohort_retention`**: Observable monthly customer acquisition cohort grid (`cohort_month` × `month_number` `0..12` up to `2018-08`), computing true first-order attribution across all years, `0.00%` for zero-retention observable cells, and omitting unobservable future cells.
 3. **`mart_rfm_segments`**: Customer-level Recency, Frequency, and Monetary scores across `93,358` unique delivered customers (`Champions`, `At-Risk VIPs`, `Loyal / Potential`, `Regular`, `Hibernating`).
    - **At-Risk VIPs Definition:** Customers in the top-two Monetary quintiles (`m_score >= 4`) **and** bottom-two Recency quintiles (`r_score <= 2`) — in this dataset, mostly high-spend single-purchase buyers inactive for 12+ months.
 4. **`mart_delivery_impact`**: Order volume, order share, revenue, average delivery days, average review score, and low-rating share (1–2 stars) across 5 SLA buckets.
@@ -76,7 +76,7 @@ flowchart LR
   - *Note on Early vs. On-Time:* On-Time orders (`4.11`) rate lower than Early orders (`4.30`); this is an empirical observation in the data, not an explanation of customer expectations or causes.
 - **State Confounder Check (`mart_delivery_impact_by_state`):** Within each of the top 5 states by order volume (`SP`, `RJ`, `MG`, `RS`, `PR`), average review scores still decline monotonically from Early (`4.25–4.33`) through On-Time (`4.01–4.20`) to Severely Late >7 days (`1.53–2.01`), showing that the delay-to-lower-rating association persists after controlling for state mix.
 - **At-Risk VIP Segment:** `14,539` **At-Risk VIPs** represent **R$ 4.51M** in historical revenue (**R$ 310.33** avg LTV, highest of all segments) with an average recency of `392.6` days.
-- **One-Time Acquisition Skew:** Only **3.00%** (`2,801` of `93,358`) of delivered customers placed 2+ orders. Month-1 cohort retention spans **0.18% to 0.72%** across 2017–2018 cohorts (with `2017-01` cohort size at `717` after excluding 2016 repeat buyers).
+- **One-Time Acquisition Skew:** Only **3.00%** (`2,801` of `93,358`) of delivered customers placed 2+ orders. Month-1 cohort retention spans **0.18% to 0.72%** across 2017–2018 cohorts (with `2017-01` cohort size at `717` after excluding 2016 repeat buyers, and `2017-01` Month-9 explicitly recorded at `0.00%`). Early cohorts are small enough that a single returning buyer shifts a cell by 0.1–0.3 percentage points.
 - **Regional Logistics Divide:** **SP** averages **8.7 delivery days** (`4.49%` late, `4.25` rating), whereas **RJ** averages **15.2 days** (`12.11%` late, `3.97` rating) and **BA** averages **19.3 days** (`12.16%` late, `3.93` rating).
 - **Top Categories:** `health_beauty` (**R$ 1.41M**, `9.16%` share), `watches_gifts` (**R$ 1.26M**, `8.20%`), and `bed_bath_table` (**R$ 1.23M**, `7.95%`).
 
@@ -124,8 +124,8 @@ olist-analytics-warehouse/
 │   ├── 01_star_schema.sql        # DDL for dimensions & fan-out-safe fact tables
 │   └── 02_analytics_marts.sql    # 7 analytical marts (KPIs, Cohorts, RFM, SLA, Confounder, Categories, States)
 ├── src/
-│   ├── build_warehouse.py        # Raw ingestion, Star Schema build & 11 automated DQ checks
-│   └── run_analytics.py          # Mart execution, reconciliation, Parquet/CSV export & CLI summaries
+│   ├── build_warehouse.py        # Raw ingestion, Star Schema build & 11 warehouse checks
+│   └── run_analytics.py          # 7 marts, 1 mart reconciliation, Parquet/CSV export & CLI summaries
 ├── tests/
 │   └── test_warehouse.py         # Synthetic pipeline, local DuckDB, and Parquet mart test suites
 ├── .gitignore
@@ -172,7 +172,7 @@ pip install -r requirements.txt
 python src/build_warehouse.py
 ```
 
-Ingests all `9` raw CSVs, builds the `analytics` Star Schema (`7` tables), and runs `11` automated data quality and reconciliation checks (exiting non-zero on failure).
+Ingests all `9` raw CSVs, builds the `analytics` Star Schema (`7` tables), and runs `11` warehouse checks (exiting non-zero on failure).
 
 ### 4. Build Analytics Marts & Export Parquet Snapshots
 
@@ -180,7 +180,7 @@ Ingests all `9` raw CSVs, builds the `analytics` Star Schema (`7` tables), and r
 python src/run_analytics.py
 ```
 
-Builds all `7` analytics marts, runs mart revenue reconciliation against `fact_orders` (`12` total pipeline checks), prints CLI summaries, and exports ZSTD Parquet snapshots to `data/marts/`.
+Builds all `7` analytics marts, runs `1` mart reconciliation check against `fact_orders` (**11 warehouse checks + 1 mart reconciliation** total), prints CLI summaries, and exports ZSTD Parquet snapshots to `data/marts/`.
 
 ### 5. Use the Marts in Power BI or Tableau
 

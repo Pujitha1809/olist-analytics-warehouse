@@ -189,6 +189,7 @@ with st.sidebar:
         - **Raw Layer:** 9 Olist CSV datasets
         - **Star Schema:** 5 Dimensions, 2 Fact Tables
         - **Analytics Layer:** 7 Pre-Aggregated Marts
+        - **Data Quality:** 11 warehouse checks + 1 mart reconciliation
         - **Scope:** Jan 2017 – Aug 2018 (Delivered)
         """
     )
@@ -224,10 +225,11 @@ weekend_share = (
 
 c1, c2, c3, c4, c5 = st.columns(5)
 c1.metric("Delivered Revenue", f"R$ {total_rev / 1e6:.2f}M")
-c2.metric("Delivered Orders", f"{total_orders:,}", f"{weekend_share:.1f}% weekend")
+c2.metric("Delivered Orders", f"{total_orders:,}")
 c3.metric("Avg Order Value", f"R$ {avg_aov:.2f}")
 c4.metric("Late Delivery Rate", f"{weighted_late:.2f}%")
 c5.metric("Avg Review Score", f"{weighted_rating:.2f} / 5.0")
+st.caption(f"{weekend_share:.1f}% of orders were placed on weekends")
 
 tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "📈 Executive Overview",
@@ -241,6 +243,9 @@ tab1, tab2, tab3, tab4, tab5 = st.tabs([
 with tab1:
     col1, col2 = st.columns([2, 1])
     with col1:
+        early_months = set(monthly_df["month_label"].head(3))
+        mom_plot_df = filtered_monthly[~filtered_monthly["month_label"].isin(early_months)]
+
         fig_rev = go.Figure()
         fig_rev.add_trace(
             go.Bar(
@@ -252,8 +257,8 @@ with tab1:
         )
         fig_rev.add_trace(
             go.Scatter(
-                x=filtered_monthly["month_label"],
-                y=filtered_monthly["mom_revenue_growth_pct"],
+                x=mom_plot_df["month_label"],
+                y=mom_plot_df["mom_revenue_growth_pct"],
                 name="MoM Growth (%)",
                 yaxis="y2",
                 line=dict(color="#FFB703", width=2.5),
@@ -262,12 +267,22 @@ with tab1:
         )
         fig_rev.update_layout(
             title="Monthly Revenue & MoM Growth (%)",
-            yaxis=dict(title="Revenue (R$)"),
-            yaxis2=dict(title="MoM Growth (%)", overlaying="y", side="right"),
+            yaxis=dict(title="Revenue (R$)", automargin=True),
+            yaxis2=dict(
+                title="MoM Growth (%)",
+                overlaying="y",
+                side="right",
+                tickformat=".0f",
+                ticksuffix="%",
+                showgrid=False,
+                automargin=True,
+            ),
             legend=dict(orientation="h", y=1.12),
+            margin=dict(r=75),
             height=430,
         )
         st.plotly_chart(fig_rev, width="stretch")
+        st.caption("MoM growth omitted for the first 3 months (very small order base)")
 
     with col2:
         fig_late = go.Figure()
@@ -292,9 +307,24 @@ with tab1:
         )
         fig_late.update_layout(
             title="Late Delivery Rate vs. Review Score",
-            yaxis=dict(title="Late Orders (%)"),
-            yaxis2=dict(title="Avg Score (1–5)", overlaying="y", side="right", range=[3.0, 5.0]),
+            yaxis=dict(
+                title="Late Orders (%)",
+                tickformat=".0f",
+                ticksuffix="%",
+                automargin=True,
+            ),
+            yaxis2=dict(
+                title="Avg Score (1–5)",
+                overlaying="y",
+                side="right",
+                range=[3.0, 5.1],
+                tickvals=[3.0, 3.5, 4.0, 4.5, 5.0],
+                tickformat=".1f",
+                showgrid=False,
+                automargin=True,
+            ),
             legend=dict(orientation="h", y=1.12),
+            margin=dict(r=75),
             height=430,
         )
         st.plotly_chart(fig_late, width="stretch")
@@ -340,9 +370,14 @@ with tab2:
     cohort_filtered = cohort_df[
         (cohort_df["month_number"] >= min_month_num) & (cohort_df["month_number"] <= 12)
     ].copy()
-    pivot = cohort_filtered.pivot(
-        index="cohort_label", columns="month_number", values="retention_rate_pct"
+    all_cohorts = sorted(cohort_df["cohort_label"].unique().tolist())
+    pivot = (
+        cohort_filtered.pivot(
+            index="cohort_label", columns="month_number", values="retention_rate_pct"
+        )
+        .reindex(index=all_cohorts)
     )
+    cohort_labels = pivot.index.tolist()
 
     fig_cohort = px.imshow(
         pivot,
@@ -351,8 +386,17 @@ with tab2:
         aspect="auto",
         labels=dict(x="Months Since First Purchase", y="Cohort Month", color="Retention %"),
     )
-    fig_cohort.update_layout(height=520)
+    fig_cohort.update_yaxes(
+        tickmode="array",
+        tickvals=cohort_labels,
+        ticktext=cohort_labels,
+    )
+    fig_cohort.update_layout(height=max(540, len(cohort_labels) * 28))
     st.plotly_chart(fig_cohort, width="stretch")
+    st.caption(
+        "Early cohorts contain only a few hundred customers, so a single returning customer can move "
+        "a cell by 0.1-0.3 percentage points. Interpret individual cells with caution."
+    )
 
     cohort_sizes = cohort_df[cohort_df["month_number"] == 0][["cohort_label", "cohort_size"]]
     fig_sizes = px.bar(

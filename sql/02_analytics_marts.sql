@@ -82,17 +82,32 @@ cohort_sizes AS (
         retained_customers AS cohort_size
     FROM cohort_activity
     WHERE month_number = 0
+),
+month_offsets AS (
+    SELECT m::INTEGER AS month_number
+    FROM GENERATE_SERIES(0, 12) AS t(m)
+),
+observable_grid AS (
+    SELECT
+        s.cohort_month,
+        s.cohort_size,
+        mo.month_number
+    FROM cohort_sizes s
+    CROSS JOIN month_offsets mo
+    WHERE (s.cohort_month + (mo.month_number * INTERVAL '1 month'))::DATE <= DATE '2018-08-01'
 )
 SELECT
-    a.cohort_month,
-    STRFTIME(a.cohort_month, '%Y-%m') AS cohort_label,
-    a.month_number,
-    s.cohort_size,
-    a.retained_customers,
-    ROUND(a.retained_customers * 100.0 / s.cohort_size, 2) AS retention_rate_pct
-FROM cohort_activity a
-JOIN cohort_sizes s ON a.cohort_month = s.cohort_month
-ORDER BY a.cohort_month, a.month_number;
+    g.cohort_month,
+    STRFTIME(g.cohort_month, '%Y-%m') AS cohort_label,
+    g.month_number,
+    g.cohort_size,
+    COALESCE(a.retained_customers, 0) AS retained_customers,
+    ROUND(COALESCE(a.retained_customers, 0) * 100.0 / g.cohort_size, 2) AS retention_rate_pct
+FROM observable_grid g
+LEFT JOIN cohort_activity a
+    ON g.cohort_month = a.cohort_month
+   AND g.month_number = a.month_number
+ORDER BY g.cohort_month, g.month_number;
 
 -- 3. RFM (Recency, Frequency, Monetary) Customer Segmentation
 -- Deterministic NTILE(5) for R and M; rule-based F score due to 97% single-order skew

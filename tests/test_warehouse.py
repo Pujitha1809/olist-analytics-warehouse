@@ -160,6 +160,25 @@ def _create_synthetic_raw_dataset(raw_dir: Path) -> None:
     )
 
 
+def _assert_cohort_observable_grid(test_case: unittest.TestCase, cohort_df: pd.DataFrame) -> None:
+    """Verify every cohort covers 0..min(12, months to 2018-08), month 0 is 100%, and no out-of-window rows exist."""
+    test_case.assertGreater(len(cohort_df), 0)
+    df = cohort_df.copy()
+    df["cohort_dt"] = pd.to_datetime(df["cohort_month"])
+
+    for cohort_dt, group in df.groupby("cohort_dt"):
+        months_to_end = (2018 - cohort_dt.year) * 12 + (8 - cohort_dt.month)
+        expected_months = list(range(0, min(12, months_to_end) + 1))
+        actual_months = sorted(int(m) for m in group["month_number"].tolist())
+        test_case.assertEqual(
+            actual_months,
+            expected_months,
+            f"Cohort {cohort_dt.strftime('%Y-%m')} month_numbers {actual_months} != {expected_months}",
+        )
+        m0_rate = float(group.loc[group["month_number"] == 0, "retention_rate_pct"].iloc[0])
+        test_case.assertEqual(m0_rate, 100.00)
+
+
 class TestSyntheticWarehousePipeline(unittest.TestCase):
     """Run the full ETL and mart pipeline on a synthetic dataset with zero external files."""
 
@@ -233,11 +252,9 @@ class TestSyntheticWarehousePipeline(unittest.TestCase):
                 ).fetchone()[0]
                 self.assertEqual(bad_rfm, 0)
 
-                # Cohort Month 0 = 100% AND 2016 customer u_2016 is excluded from 2017-01 cohort
-                bad_m0 = con.execute(
-                    "SELECT COUNT(*) FROM analytics.mart_cohort_retention WHERE month_number = 0 AND retention_rate_pct != 100.00"
-                ).fetchone()[0]
-                self.assertEqual(bad_m0, 0)
+                # Cohort Month 0 = 100%, observable grid complete, and 2016 customer u_2016 excluded from 2017-01
+                cohort_df = con.execute("SELECT * FROM analytics.mart_cohort_retention").df()
+                _assert_cohort_observable_grid(self, cohort_df)
                 jan_2017_cohort = con.execute(
                     "SELECT COUNT(*) FROM analytics.mart_cohort_retention WHERE cohort_label = '2017-01'"
                 ).fetchone()[0]
@@ -321,11 +338,13 @@ class TestOlistWarehouseIntegration(unittest.TestCase):
         ).fetchone()[0]
         self.assertEqual(invalid_scores, 0)
 
-    def test_cohort_month_zero_is_100_percent(self) -> None:
-        bad_m0 = self.con.execute(
-            "SELECT COUNT(*) FROM analytics.mart_cohort_retention WHERE month_number = 0 AND retention_rate_pct != 100.00"
-        ).fetchone()[0]
-        self.assertEqual(bad_m0, 0)
+    def test_cohort_observable_grid_and_month_zero(self) -> None:
+        cohort_df = self.con.execute("SELECT * FROM analytics.mart_cohort_retention").df()
+        _assert_cohort_observable_grid(self, cohort_df)
+        jan_m9 = cohort_df[(cohort_df["cohort_label"] == "2017-01") & (cohort_df["month_number"] == 9)]
+        self.assertEqual(len(jan_m9), 1)
+        self.assertEqual(int(jan_m9["retained_customers"].iloc[0]), 0)
+        self.assertEqual(float(jan_m9["retention_rate_pct"].iloc[0]), 0.00)
 
 
 class TestCommittedParquetMarts(unittest.TestCase):
@@ -359,6 +378,10 @@ class TestCommittedParquetMarts(unittest.TestCase):
 
         cat_df = pd.read_parquet(MARTS_DIR / "mart_category_performance.parquet")
         self.assertAlmostEqual(float(cat_df["revenue_share_pct"].sum()), 100.0, delta=0.5)
+
+        cohort_df = pd.read_parquet(MARTS_DIR / "mart_cohort_retention.parquet")
+        _assert_cohort_observable_grid(self, cohort_df)
+        self.assertEqual(cohort_df["cohort_label"].nunique(), 20)
 
 
 if __name__ == "__main__":
