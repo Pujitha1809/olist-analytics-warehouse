@@ -68,18 +68,21 @@ SELECT
     CASE WHEN EXTRACT(ISODOW FROM d) IN (6, 7) THEN TRUE ELSE FALSE END AS is_weekend
 FROM GENERATE_SERIES(DATE '2016-01-01', DATE '2018-12-31', INTERVAL 1 DAY) AS t(d);
 
--- 6. Fact: Order Items (item-level grain for category, freight & seller analysis)
+-- 6. Fact: Order Items (item-level grain for category, freight, date & seller analysis)
 CREATE OR REPLACE TABLE analytics.fact_order_items AS
 SELECT
     oi.order_id,
     CAST(oi.order_item_id AS INTEGER) AS order_item_id,
     oi.product_id,
     oi.seller_id,
+    CAST(o.order_purchase_timestamp AS DATE) AS purchase_date_key,
     CAST(oi.shipping_limit_date AS TIMESTAMP) AS shipping_limit_ts,
     CAST(oi.price AS DOUBLE) AS item_price,
     CAST(oi.freight_value AS DOUBLE) AS freight_value,
     CAST(oi.price + oi.freight_value AS DOUBLE) AS total_item_value
-FROM raw.order_items oi;
+FROM raw.order_items oi
+LEFT JOIN raw.orders o
+    ON oi.order_id = o.order_id;
 
 -- 7. Fact: Orders (order-level grain; payments & reviews pre-aggregated to prevent fan-out)
 CREATE OR REPLACE TABLE analytics.fact_orders AS
@@ -116,7 +119,7 @@ SELECT
     c.state AS customer_state,
     o.order_status,
     CAST(o.order_purchase_timestamp AS TIMESTAMP) AS purchase_ts,
-    CAST(o.order_purchase_timestamp AS DATE) AS purchase_date,
+    CAST(o.order_purchase_timestamp AS DATE) AS purchase_date_key,
     DATE_TRUNC('month', CAST(o.order_purchase_timestamp AS TIMESTAMP))::DATE AS purchase_month,
     CAST(o.order_approved_at AS TIMESTAMP) AS approved_ts,
     CAST(o.order_delivered_carrier_date AS TIMESTAMP) AS delivered_carrier_ts,

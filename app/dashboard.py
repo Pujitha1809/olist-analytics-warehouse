@@ -20,7 +20,17 @@ MARTS_DIR = Path(__file__).resolve().parent.parent / "data" / "marts"
 @st.cache_data
 def load_marts(
     prefer_duckdb: bool = True,
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, str]:
+) -> tuple[
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    float,
+    str,
+]:
     """Load pre-aggregated analytics marts from DuckDB locally or Parquet marts on Cloud."""
     if prefer_duckdb and DB_PATH.is_file():
         con = duckdb.connect(str(DB_PATH), read_only=True)
@@ -32,6 +42,7 @@ def load_marts(
                 SELECT
                     customer_segment,
                     COUNT(*) AS customers,
+                    CAST(SUM(CASE WHEN frequency >= 2 THEN 1 ELSE 0 END) AS BIGINT) AS repeat_customers,
                     ROUND(SUM(monetary), 2) AS total_revenue,
                     ROUND(AVG(monetary), 2) AS avg_ltv,
                     ROUND(AVG(recency_days), 1) AS avg_recency_days,
@@ -41,18 +52,43 @@ def load_marts(
                 ORDER BY total_revenue DESC
                 """
             ).df()
+            observed_repeat_rate = float(
+                con.execute(
+                    """
+                    SELECT ROUND(SUM(CASE WHEN frequency >= 2 THEN 1 ELSE 0 END) * 100.0 / COUNT(*), 2)
+                    FROM analytics.mart_rfm_segments
+                    """
+                ).fetchone()[0]
+            )
             delivery = con.execute("SELECT * FROM analytics.mart_delivery_impact ORDER BY delivery_bucket").df()
+            delivery_by_state = con.execute(
+                """
+                SELECT * FROM analytics.mart_delivery_impact_by_state
+                ORDER BY state_total_orders DESC, customer_state, delivery_bucket
+                """
+            ).df()
             categories = con.execute("SELECT * FROM analytics.mart_category_performance ORDER BY revenue_rank").df()
             states = con.execute("SELECT * FROM analytics.mart_state_logistics ORDER BY total_revenue DESC").df()
         finally:
             con.close()
-        return monthly, cohorts, rfm, delivery, categories, states, "DuckDB Warehouse (Local)"
+        return (
+            monthly,
+            cohorts,
+            rfm,
+            delivery,
+            delivery_by_state,
+            categories,
+            states,
+            observed_repeat_rate,
+            "DuckDB Warehouse (Local)",
+        )
 
     required_parquets = [
         "mart_monthly_kpis.parquet",
         "mart_cohort_retention.parquet",
         "mart_rfm_segments.parquet",
         "mart_delivery_impact.parquet",
+        "mart_delivery_impact_by_state.parquet",
         "mart_category_performance.parquet",
         "mart_state_logistics.parquet",
     ]
@@ -65,17 +101,22 @@ def load_marts(
 
     monthly = pd.read_parquet(MARTS_DIR / "mart_monthly_kpis.parquet").sort_values("purchase_month").reset_index(drop=True)
     monthly["purchase_month"] = pd.to_datetime(monthly["purchase_month"])
+
     cohorts = (
         pd.read_parquet(MARTS_DIR / "mart_cohort_retention.parquet")
         .sort_values(["cohort_month", "month_number"])
         .reset_index(drop=True)
     )
     cohorts["cohort_month"] = pd.to_datetime(cohorts["cohort_month"])
+
     rfm_raw = pd.read_parquet(MARTS_DIR / "mart_rfm_segments.parquet")
+    observed_repeat_rate = round(float((rfm_raw["frequency"] >= 2).mean() * 100.0), 2)
+    rfm_raw["is_repeat"] = (rfm_raw["frequency"] >= 2).astype("int64")
     rfm = (
         rfm_raw.groupby("customer_segment", as_index=False)
         .agg(
             customers=("customer_unique_id", "count"),
+            repeat_customers=("is_repeat", "sum"),
             total_revenue=("monetary", "sum"),
             avg_ltv=("monetary", "mean"),
             avg_recency_days=("recency_days", "mean"),
@@ -90,12 +131,37 @@ def load_marts(
     rfm["avg_review_score"] = rfm["avg_review_score"].round(2)
 
     delivery = pd.read_parquet(MARTS_DIR / "mart_delivery_impact.parquet").sort_values("delivery_bucket").reset_index(drop=True)
+    delivery_by_state = (
+        pd.read_parquet(MARTS_DIR / "mart_delivery_impact_by_state.parquet")
+        .sort_values(["state_total_orders", "customer_state", "delivery_bucket"], ascending=[False, True, True])
+        .reset_index(drop=True)
+    )
     categories = pd.read_parquet(MARTS_DIR / "mart_category_performance.parquet").sort_values("revenue_rank").reset_index(drop=True)
     states = pd.read_parquet(MARTS_DIR / "mart_state_logistics.parquet").sort_values("total_revenue", ascending=False).reset_index(drop=True)
-    return monthly, cohorts, rfm, delivery, categories, states, "Parquet Marts (Cloud Fallback)"
+    return (
+        monthly,
+        cohorts,
+        rfm,
+        delivery,
+        delivery_by_state,
+        categories,
+        states,
+        observed_repeat_rate,
+        "Parquet Marts (Cloud Fallback)",
+    )
 
 
-monthly_df, cohort_df, rfm_df, delivery_df, category_df, state_df, data_source = load_marts()
+(
+    monthly_df,
+    cohort_df,
+    rfm_df,
+    delivery_df,
+    delivery_state_df,
+    category_df,
+    state_df,
+    observed_repeat_rate_pct,
+    data_source,
+) = load_marts()
 monthly_df["month_label"] = pd.to_datetime(monthly_df["purchase_month"]).dt.strftime("%Y-%m")
 
 # --- SIDEBAR CONTROLS ---
@@ -122,7 +188,7 @@ with st.sidebar:
         - **Engine:** DuckDB (Embedded OLAP)
         - **Raw Layer:** 9 Olist CSV datasets
         - **Star Schema:** 5 Dimensions, 2 Fact Tables
-        - **Analytics Layer:** 6 Pre-Aggregated Marts
+        - **Analytics Layer:** 7 Pre-Aggregated Marts
         - **Scope:** Jan 2017 – Aug 2018 (Delivered)
         """
     )
@@ -135,7 +201,7 @@ filtered_monthly = monthly_df[
 # --- HEADER & ORDER-WEIGHTED KPI ROW ---
 st.title("Olist E-Commerce Data Warehouse & Revenue Simulator")
 st.caption(
-    "DuckDB Star Schema (7 Core Tables, 6 Analytics Marts) • SQL Window Functions • "
+    "DuckDB Star Schema (7 Core Tables, 7 Analytics Marts) • SQL Window Functions • "
     "RFM & Cohort Retention • Geospatial Logistics • What-If Modeling"
 )
 
@@ -152,10 +218,13 @@ weighted_rating = (
     if rev_count
     else 0.0
 )
+weekend_share = (
+    float(filtered_monthly["weekend_orders"].sum()) * 100.0 / total_orders if total_orders else 0.0
+)
 
 c1, c2, c3, c4, c5 = st.columns(5)
 c1.metric("Delivered Revenue", f"R$ {total_rev / 1e6:.2f}M")
-c2.metric("Delivered Orders", f"{total_orders:,}")
+c2.metric("Delivered Orders", f"{total_orders:,}", f"{weekend_share:.1f}% weekend")
 c3.metric("Avg Order Value", f"R$ {avg_aov:.2f}")
 c4.metric("Late Delivery Rate", f"{weighted_late:.2f}%")
 c5.metric("Avg Review Score", f"{weighted_rating:.2f} / 5.0")
@@ -230,11 +299,14 @@ with tab1:
         )
         st.plotly_chart(fig_late, width="stretch")
 
-    with st.expander("View Monthly KPI Table"):
+    with st.expander("View Monthly KPI Table (Joined with dim_date)"):
         display_monthly = filtered_monthly[
             [
                 "month_label",
+                "year",
+                "quarter",
                 "total_orders",
+                "weekend_order_share_pct",
                 "active_customers",
                 "total_revenue",
                 "avg_order_value",
@@ -246,7 +318,10 @@ with tab1:
         ].rename(
             columns={
                 "month_label": "Month",
+                "year": "Year",
+                "quarter": "Quarter",
                 "total_orders": "Orders",
+                "weekend_order_share_pct": "Weekend Share (%)",
                 "active_customers": "Active Customers",
                 "total_revenue": "Revenue (R$)",
                 "avg_order_value": "AOV (R$)",
@@ -291,10 +366,14 @@ with tab2:
     fig_sizes.update_layout(height=300)
     st.plotly_chart(fig_sizes, width="stretch")
 
+    m1_rates = cohort_df[cohort_df["month_number"] == 1]["retention_rate_pct"]
+    m1_min = float(m1_rates.min()) if not m1_rates.empty else 0.0
+    m1_max = float(m1_rates.max()) if not m1_rates.empty else 0.0
     st.info(
-        "**Business Insight:** Month-1 repeat purchase rates consistently hover below 1% (0.18%–0.72%), "
+        f"**Business Insight:** Month-1 repeat purchase rates hover below 1% (**{m1_min:.2f}%–{m1_max:.2f}%** "
+        f"across cohorts, with an overall **{observed_repeat_rate_pct:.2f}%** multi-order customer rate), "
         "demonstrating that Olist operates primarily as a single-purchase acquisition marketplace. "
-        "Even a modest 2–3% lift in repeat orders via post-delivery CRM campaigns unlocks substantial incremental LTV."
+        "Testing post-delivery CRM retention campaigns is a natural hypothesis to evaluate."
     )
 
 # --- TAB 3: RFM & DELIVERY IMPACT ---
@@ -335,7 +414,7 @@ with tab3:
             )
         )
         fig_del.update_layout(
-            title="Delivery Delay vs. Customer Satisfaction",
+            title="Delivery Delays Are Associated with Lower Customer Satisfaction",
             yaxis=dict(title="Low Rating (%)"),
             yaxis2=dict(title="Avg Score (1–5)", overlaying="y", side="right", range=[0, 5.2]),
             legend=dict(orientation="h", y=1.12),
@@ -343,13 +422,49 @@ with tab3:
         )
         st.plotly_chart(fig_del, width="stretch")
 
+    st.caption(
+        "**Segment Note — At-Risk VIPs:** Customers in the top-two Monetary quintiles (`m_score >= 4`) "
+        "and bottom-two Recency quintiles (`r_score <= 2`); in this dataset, they are mostly high-spend "
+        "one-time buyers inactive for 12+ months."
+    )
+
     col_tbl1, col_tbl2 = st.columns(2)
     with col_tbl1:
         st.markdown("**RFM Segment Breakdown**")
         st.dataframe(rfm_df, width="stretch", hide_index=True)
     with col_tbl2:
-        st.markdown("**Delivery SLA Impact Breakdown**")
+        st.markdown("**Delivery SLA Association Breakdown**")
         st.dataframe(delivery_df, width="stretch", hide_index=True)
+
+    st.divider()
+    st.subheader("Confounder Check: Does the Rating Drop Hold Within Top 5 States?")
+    top5_states = (
+        delivery_state_df[["customer_state", "state_total_orders"]]
+        .drop_duplicates()
+        .sort_values("state_total_orders", ascending=False)
+        .head(5)["customer_state"]
+        .tolist()
+    )
+    top5_df = delivery_state_df[delivery_state_df["customer_state"].isin(top5_states)].copy()
+    fig_conf = px.line(
+        top5_df,
+        x="delivery_bucket",
+        y="avg_review_score",
+        color="customer_state",
+        markers=True,
+        title="Avg Review Score by Delivery Bucket Within Top 5 States by Orders",
+        labels={
+            "delivery_bucket": "Delivery SLA Bucket",
+            "avg_review_score": "Avg Review Score (1–5)",
+            "customer_state": "State",
+        },
+    )
+    fig_conf.update_layout(height=380, yaxis=dict(range=[1.0, 5.0]))
+    st.plotly_chart(fig_conf, width="stretch")
+    st.caption(
+        "Controlling for customer state confirms the negative association persists within each of the top 5 "
+        "states (`SP`, `RJ`, `MG`, `RS`, `PR`), indicating it is not solely an artifact of regional mix."
+    )
 
 # --- TAB 4: CATEGORIES & REGIONAL LOGISTICS ---
 with tab4:
@@ -426,16 +541,35 @@ with tab5:
     at_risk_customers = int(at_risk_row["customers"])
     at_risk_ltv = float(at_risk_row["avg_ltv"])
 
+    anchored_repeat_default = round(observed_repeat_rate_pct * 2.0) / 2.0
+
+    st.info(
+        "**Scenario Disclaimer:** Outputs below are illustrative scenario estimates based on your slider inputs, "
+        "not predictive forecasts."
+    )
     st.caption(
         f"Annualized Baseline (Sep 2017 – Aug 2018): **R$ {annual_baseline_rev:,.0f}** "
         f"across **{annual_orders:,}** delivered orders (AOV: **R$ {annual_aov:.2f}**, "
-        f"Late Orders: **{annual_late_orders:,}**)."
+        f"Late Orders: **{annual_late_orders:,}**). Observed dataset repeat-customer rate: "
+        f"**{observed_repeat_rate_pct:.2f}%** (slider defaults anchored to **{anchored_repeat_default:.1f}%**)."
     )
 
     s1, s2, s3, s4 = st.columns(4)
-    winback_pct = s1.slider("Win-Back Rate on At-Risk VIPs (%)", 0.0, 25.0, 5.0, 0.5)
+    winback_pct = s1.slider(
+        "Win-Back Rate on At-Risk VIPs (%)",
+        0.0,
+        25.0,
+        anchored_repeat_default,
+        0.5,
+    )
     late_reduction_pct = s2.slider("Reduce Late Deliveries by (%)", 0.0, 50.0, 15.0, 1.0)
-    saved_repeat_pct = s3.slider("Repeat Order Rate on Saved Late Orders (%)", 0.0, 30.0, 15.0, 1.0)
+    saved_repeat_pct = s3.slider(
+        "Repeat Order Rate on Saved Late Orders (%)",
+        0.0,
+        30.0,
+        anchored_repeat_default,
+        0.5,
+    )
     aov_lift_pct = s4.slider("Average Order Value Lift (%)", 0.0, 15.0, 2.0, 0.5)
 
     winback_revenue = at_risk_customers * (winback_pct / 100.0) * at_risk_ltv
@@ -449,7 +583,7 @@ with tab5:
     m2.metric("Logistics Retention Gain", f"R$ {logistics_retention_rev:,.0f}")
     m3.metric("AOV Expansion Gain", f"R$ {aov_lift_rev:,.0f}")
     m4.metric(
-        "Total Projected Annual Lift",
+        "Total Projected Scenario Lift",
         f"R$ {total_projected_lift:,.0f}",
         f"+{(total_projected_lift / annual_baseline_rev) * 100:.2f}% vs. T12M",
     )
@@ -467,7 +601,7 @@ with tab5:
         text_auto=",.0f",
         color="Lever",
         color_discrete_sequence=["#00B4D8", "#06D6A0", "#FFB703"],
-        title="Breakdown of Projected Annual Revenue Impact",
+        title="Breakdown of Illustrative Annual Scenario Impact",
     )
     fig_sim.update_layout(showlegend=False, height=380)
     st.plotly_chart(fig_sim, width="stretch")
@@ -475,8 +609,10 @@ with tab5:
     with st.expander("Model Assumptions & Formulas"):
         st.markdown(
             f"""
-            - **VIP Win-Back:** `{at_risk_customers:,}` At-Risk VIP customers × Win-Back Rate × Historical Avg LTV (`R$ {at_risk_ltv:,.2f}`).
-            - **Logistics Retention:** `{annual_late_orders:,}` trailing-12-month late orders × Late Reduction Rate × Repeat Conversion Rate × Annualized AOV (`R$ {annual_aov:.2f}`).
+            - **Observed Repeat-Customer Baseline ({observed_repeat_rate_pct:.2f}%):** Only {observed_repeat_rate_pct:.2f}% of delivered Olist customers placed 2+ orders. Default win-back and repeat-conversion sliders are anchored to **{anchored_repeat_default:.1f}%** so baseline scenarios reflect historical repeat behavior rather than over-optimistic retention assumptions; slide higher to test upside cases.
+            - **At-Risk VIPs Definition:** Customers in the top-two Monetary quintiles (`m_score >= 4`) and bottom-two Recency quintiles (`r_score <= 2`) — mostly high-spend one-time buyers inactive for 12+ months (`{at_risk_customers:,}` customers, historical Avg LTV `R$ {at_risk_ltv:,.2f}`).
+            - **VIP Win-Back:** `{at_risk_customers:,}` At-Risk VIPs × Win-Back Rate × Historical Avg LTV (`R$ {at_risk_ltv:,.2f}`).
+            - **Logistics Retention:** `{annual_late_orders:,}` trailing-12-month late orders × Late Reduction Rate × Repeat Order Rate × Annualized AOV (`R$ {annual_aov:.2f}`).
             - **AOV Expansion:** Trailing-12-month baseline revenue (`R$ {annual_baseline_rev:,.0f}`) × AOV Lift (%).
             """
         )

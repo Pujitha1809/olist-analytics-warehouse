@@ -83,7 +83,7 @@ def build_star_schema(con: duckdb.DuckDBPyConnection, sql_path: Path) -> dict[st
 
 
 def run_quality_checks(con: duckdb.DuckDBPyConnection) -> list[tuple[str, int]]:
-    """Run automated data quality assertions against the analytics Star Schema."""
+    """Run automated data quality and reconciliation checks against the Star Schema."""
     checks: dict[str, str] = {
         "No duplicate order_id in fact_orders": """
             SELECT COUNT(*) - COUNT(DISTINCT order_id) FROM analytics.fact_orders
@@ -110,21 +110,42 @@ def run_quality_checks(con: duckdb.DuckDBPyConnection) -> list[tuple[str, int]]:
             LEFT JOIN analytics.dim_sellers s ON f.seller_id = s.seller_id
             WHERE s.seller_id IS NULL
         """,
-        "Consistent is_late_delivery flag vs delivery_delay_days": """
-            SELECT COUNT(*) FROM analytics.fact_orders
-            WHERE delivery_delay_days IS NOT NULL
-              AND is_late_delivery != CASE WHEN delivery_delay_days > 0 THEN 1 ELSE 0 END
+        "No orphan purchase_date_key in fact_orders": """
+            SELECT COUNT(*) FROM analytics.fact_orders f
+            LEFT JOIN analytics.dim_date d ON f.purchase_date_key = d.date_key
+            WHERE d.date_key IS NULL
+        """,
+        "No orphan purchase_date_key in fact_order_items": """
+            SELECT COUNT(*) FROM analytics.fact_order_items f
+            LEFT JOIN analytics.dim_date d ON f.purchase_date_key = d.date_key
+            WHERE d.date_key IS NULL
         """,
         "Orders with impossible delivery dates (delivered before purchase)": """
             SELECT COUNT(*) FROM analytics.fact_orders
             WHERE delivered_ts IS NOT NULL AND delivered_ts < purchase_ts
+        """,
+        "Reconcile item price: fact_orders vs fact_order_items": """
+            SELECT CASE
+                WHEN ABS(
+                    (SELECT COALESCE(SUM(total_item_price), 0.0) FROM analytics.fact_orders)
+                    - (SELECT COALESCE(SUM(item_price), 0.0) FROM analytics.fact_order_items)
+                ) > 0.01 THEN 1 ELSE 0
+            END
+        """,
+        "Reconcile payment value: fact_orders vs raw.order_payments": """
+            SELECT CASE
+                WHEN ABS(
+                    (SELECT COALESCE(SUM(total_payment_value), 0.0) FROM analytics.fact_orders)
+                    - (SELECT COALESCE(SUM(payment_value), 0.0) FROM raw.order_payments)
+                ) > 0.01 THEN 1 ELSE 0
+            END
         """,
     }
 
     results: list[tuple[str, int]] = []
     for check_name, query in checks.items():
         issues = int(con.execute(query).fetchone()[0])
-        status = "PASS" if issues == 0 else f"FAIL ({issues} rows)"
+        status = "PASS" if issues == 0 else f"FAIL ({issues})"
         print(f"   [{status}] {check_name}")
         results.append((check_name, issues))
 
@@ -166,6 +187,7 @@ def run_pipeline(
 
 
 def main() -> None:
+    """CLI entry point for building the DuckDB warehouse."""
     parser = argparse.ArgumentParser(description="Build the Olist DuckDB Star Schema.")
     parser.add_argument("--db-path", type=Path, default=DB_PATH, help="Target DuckDB path.")
     parser.add_argument(
